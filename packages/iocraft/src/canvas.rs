@@ -6,6 +6,7 @@ use std::{
     io::{self, Write},
     sync::{Arc, Once},
 };
+use taffy::{Point, Rect};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -310,12 +311,34 @@ impl Canvas {
         clip_height: usize,
     ) -> CanvasSubviewMut<'_> {
         CanvasSubviewMut {
-            y,
-            x,
+            x: x as i64,
+            y: y as i64,
             clip_x,
             clip_y,
             clip_width,
             clip_height,
+            canvas: self,
+        }
+    }
+
+    pub(crate) fn subview_mut_with_clip(
+        &mut self,
+        origin: Point<i64>,
+        clip: Rect<i64>,
+    ) -> CanvasSubviewMut<'_> {
+        let width = self.width() as i64;
+        let height = self.height() as i64;
+        let left = clip.left.clamp(0, width);
+        let top = clip.top.clamp(0, height);
+        let right = clip.right.clamp(left, width);
+        let bottom = clip.bottom.clamp(top, height);
+        CanvasSubviewMut {
+            x: origin.x,
+            y: origin.y,
+            clip_x: left as isize,
+            clip_y: top as isize,
+            clip_width: (right - left) as usize,
+            clip_height: (bottom - top) as usize,
             canvas: self,
         }
     }
@@ -564,8 +587,8 @@ impl Display for Canvas {
 /// Represents a writeable region of a [`Canvas`]. All coordinates provided to functions of this
 /// type are relative to the region's top-left corner.
 pub struct CanvasSubviewMut<'a> {
-    x: isize,
-    y: isize,
+    x: i64,
+    y: i64,
     clip_x: isize,
     clip_y: isize,
     clip_width: usize,
@@ -1332,6 +1355,35 @@ line two
             .subview_mut(0, 0, 0, 0, 5, 1)
             .set_text(0, 0, "a", CanvasTextStyle::default());
         assert!(!canvas.cell(0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_subview_with_a_wide_origin_and_empty_clip() {
+        let mut canvas = Canvas::new(4, 2);
+        let origin = Point { x: 0, y: -80_000 };
+        canvas
+            .subview_mut_with_clip(
+                origin,
+                Rect {
+                    left: 1,
+                    right: 3,
+                    top: 1,
+                    bottom: 2,
+                },
+            )
+            .set_text(0, 80_001, "abcd", CanvasTextStyle::default());
+        canvas
+            .subview_mut_with_clip(
+                origin,
+                Rect {
+                    left: 3,
+                    right: 1,
+                    top: 1,
+                    bottom: 2,
+                },
+            )
+            .set_text(0, 80_001, "wxyz", CanvasTextStyle::default());
+        assert_eq!(canvas.to_string(), "\n bc\n");
     }
 
     #[test]
