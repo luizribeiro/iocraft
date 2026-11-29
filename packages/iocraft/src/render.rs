@@ -10,6 +10,7 @@ use crate::{
 use core::{
     any::Any,
     cell::{Ref, RefMut},
+    ops::Range,
     pin::Pin,
     task::{self, Poll},
 };
@@ -274,6 +275,25 @@ impl ComponentDrawer<'_> {
     pub fn canvas_position(&self) -> Point<i16> {
         self.node_position
             .map(|position| position.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16)
+    }
+
+    /// Returns the zero-based rows of the component's layout that intersect the visible canvas.
+    /// The end is exclusive. The range is empty if the component is fully clipped on either axis.
+    pub fn visible_rows(&self) -> Range<usize> {
+        let x = self.node_position.x;
+        let left = x.max(self.clip_rect.left);
+        let right = x
+            .saturating_add(self.node_size.width)
+            .min(self.clip_rect.right);
+        if left >= right {
+            return 0..0;
+        }
+
+        let y = self.node_position.y;
+        let height = self.node_size.height;
+        let start = self.clip_rect.top.saturating_sub(y).clamp(0, height);
+        let end = self.clip_rect.bottom.saturating_sub(y).clamp(start, height);
+        start as usize..end as usize
     }
 
     pub(crate) fn geometry(&self) -> (Point<i64>, Size<i64>, Rect<i64>) {
@@ -1311,5 +1331,41 @@ mod tests {
         }
         .render(None);
         assert_eq!(canvas.get_text(0, 0, 1, 1), "v");
+    }
+
+    #[test]
+    fn visible_rows_are_relative_and_respect_ancestor_clipping() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default, Props)]
+        struct ProbeProps {
+            rows: Arc<Mutex<Vec<Range<usize>>>>,
+        }
+
+        #[component]
+        fn Probe(mut hooks: Hooks, props: &ProbeProps) -> impl Into<AnyElement<'static>> {
+            struct Capture(Arc<Mutex<Vec<Range<usize>>>>);
+            impl Hook for Capture {
+                fn pre_component_draw(&mut self, drawer: &mut ComponentDrawer) {
+                    self.0.lock().unwrap().push(drawer.visible_rows());
+                }
+            }
+
+            hooks.use_hook(|| Capture(Arc::clone(&props.rows)));
+            element!(View(width: 4, height: 8))
+        }
+
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        element! {
+            View(width: 10, height: 10) {
+                View(width: 6, height: 4, overflow: Overflow::Hidden) {
+                    View(position: Position::Absolute, left: -2, top: -3) { Probe(rows: Arc::clone(&rows)) }
+                    View(position: Position::Absolute, left: 8, top: 0) { Probe(rows: Arc::clone(&rows)) }
+                    View(position: Position::Absolute, left: 0, top: 8) { Probe(rows: Arc::clone(&rows)) }
+                }
+            }
+        }
+        .render(None);
+        assert_eq!(*rows.lock().unwrap(), [3..7, 0..0, 0..0]);
     }
 }
