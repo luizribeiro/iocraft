@@ -498,11 +498,11 @@ impl<'a> Tree<'a> {
         did_clear_terminal_output
     }
 
-    fn render(
+    fn update_and_layout(
         &mut self,
         max_width: Option<usize>,
         terminal: Option<&mut Terminal<'_>>,
-    ) -> RenderOutput {
+    ) -> (Size<usize>, bool) {
         let did_clear_terminal_output = self.update(max_width, terminal);
 
         self.layout_engine
@@ -527,10 +527,20 @@ impl<'a> Tree<'a> {
             .layout_engine
             .layout(self.wrapper_node_id)
             .expect("we should be able to get the wrapper layout");
-        let mut canvas = Canvas::new(
-            wrapper_layout.size.width as _,
-            wrapper_layout.size.height as _,
-        );
+        let size = Size {
+            width: wrapper_layout.size.width as usize,
+            height: wrapper_layout.size.height as usize,
+        };
+        (size, did_clear_terminal_output)
+    }
+
+    fn render(
+        &mut self,
+        max_width: Option<usize>,
+        terminal: Option<&mut Terminal<'_>>,
+    ) -> RenderOutput {
+        let (size, did_clear_terminal_output) = self.update_and_layout(max_width, terminal);
+        let mut canvas = Canvas::new(size.width, size.height);
         let root_layout = self
             .layout_engine
             .layout(self.root_component.node_id())
@@ -541,9 +551,9 @@ impl<'a> Tree<'a> {
             node_size: root_layout.size.map(|size| size as i64),
             clip_rect: Rect {
                 left: 0,
-                right: wrapper_layout.size.width as _,
+                right: size.width as i64,
                 top: 0,
-                bottom: wrapper_layout.size.height as _,
+                bottom: size.height as i64,
             },
             context: DrawContext {
                 layout_engine: &self.layout_engine,
@@ -670,6 +680,13 @@ pub(crate) fn render<E: ElementExt>(mut e: E, max_width: Option<usize>) -> Canva
     let h = e.helper();
     let mut tree = Tree::new(e.props_mut(), h);
     tree.render(max_width, None).canvas
+}
+
+pub(crate) fn measure<E: ElementExt>(element: &mut E, max_width: Option<usize>) -> (usize, usize) {
+    let helper = element.helper();
+    let mut tree = Tree::new(element.props_mut(), helper);
+    let (size, _) = tree.update_and_layout(max_width, None);
+    (size.width, size.height)
 }
 
 pub(crate) async fn terminal_render_loop<E>(e: &mut E, term: Terminal<'_>) -> io::Result<()>
