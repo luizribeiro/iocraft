@@ -2,7 +2,7 @@ use crate::{
     any_key::AnyKey,
     backend::{default_terminal_size, default_terminal_write, TerminalBackend},
     component::{Component, ComponentHelper, ComponentHelperExt},
-    mock_terminal_render_loop,
+    measure, mock_terminal_render_loop,
     props::AnyProps,
     render, terminal_render_loop, Canvas, MockTerminalConfig, Terminal,
 };
@@ -202,6 +202,12 @@ pub trait ElementExt: private::Sealed + Sized {
 
     /// Renders the element into a canvas.
     fn render(&mut self, max_width: Option<usize>) -> Canvas;
+
+    /// Returns the `(width, height)` in cells that [`Self::render`] would allocate for this element.
+    /// Runs component updates and layout without drawing.
+    fn measure(&mut self, max_width: Option<usize>) -> (usize, usize) {
+        measure(self, max_width)
+    }
 
     /// Renders the element into a string.
     ///
@@ -714,6 +720,37 @@ mod tests {
         io,
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn measure_matches_canvas_dimensions() {
+        let mut element = element! {
+            View(width: 100pct) {
+                Text(content: "A long line of text that wraps in a narrow view.", wrap: TextWrap::Wrap)
+            }
+        };
+        for width in [None, Some(10), Some(32)] {
+            let size = element.measure(width);
+            let canvas = element.render(width);
+            assert_eq!(size, (canvas.width(), canvas.height()));
+        }
+    }
+
+    #[test]
+    fn measure_supports_large_layouts_without_drawing() {
+        #[component]
+        fn Large(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+            struct FailOnDraw;
+            impl Hook for FailOnDraw {
+                fn pre_component_draw(&mut self, _: &mut ComponentDrawer) {
+                    panic!("measuring must not draw the component");
+                }
+            }
+            hooks.use_hook(|| FailOnDraw);
+            element!(View(width: 100pct, height: 70_000))
+        }
+
+        assert_eq!(element!(Large).measure(Some(80)), (80, 70_000));
+    }
 
     struct RecordingBackend {
         calls: Arc<Mutex<Vec<&'static str>>>,
