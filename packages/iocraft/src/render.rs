@@ -11,6 +11,7 @@ use crate::{
 use core::{
     any::Any,
     cell::{Ref, RefMut},
+    ops::Range,
     pin::Pin,
     task::{self, Poll},
 };
@@ -238,9 +239,9 @@ struct DrawContext<'a> {
 /// utilize during the draw phase.
 pub struct ComponentDrawer<'a> {
     node_id: NodeId,
-    node_position: Point<i16>,
-    node_size: Size<u16>,
-    clip_rect: Rect<u16>,
+    node_position: Point<i64>,
+    node_size: Size<i64>,
+    clip_rect: Rect<i64>,
     context: DrawContext<'a>,
 }
 
@@ -262,30 +263,47 @@ impl ComponentDrawer<'_> {
             .expect("we should be able to get the style")
     }
 
-    /// Gets the size of the component.
+    /// Gets the size of the component, clamped to `u16::MAX` on each axis.
     pub fn size(&self) -> Size<u16> {
         self.node_size
+            .map(|size| size.clamp(0, i64::from(u16::MAX)) as u16)
     }
 
     /// Gets the position of the component relative to the top left of the canvas.
+    /// Coordinates outside the range of `i16` are clamped.
     pub fn canvas_position(&self) -> Point<i16> {
         self.node_position
+            .map(|position| position.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16)
     }
 
-    pub(crate) fn clip_rect(&self) -> Rect<u16> {
-        self.clip_rect
+    /// Returns the zero-based rows of the component's layout that intersect the visible canvas.
+    /// The end is exclusive. The range is empty if the component is fully clipped on either axis.
+    pub fn visible_rows(&self) -> Range<usize> {
+        let x = self.node_position.x;
+        let left = x.max(self.clip_rect.left);
+        let right = x
+            .saturating_add(self.node_size.width)
+            .min(self.clip_rect.right);
+        if left >= right {
+            return 0..0;
+        }
+
+        let y = self.node_position.y;
+        let height = self.node_size.height;
+        let start = self.clip_rect.top.saturating_sub(y).clamp(0, height);
+        let end = self.clip_rect.bottom.saturating_sub(y).clamp(start, height);
+        start as usize..end as usize
+    }
+
+    pub(crate) fn geometry(&self) -> (Point<i64>, Size<i64>, Rect<i64>) {
+        (self.node_position, self.node_size, self.clip_rect)
     }
 
     /// Gets the region of the canvas that the component should be drawn to.
     pub fn canvas(&mut self) -> CanvasSubviewMut<'_> {
-        self.context.canvas.subview_mut(
-            self.node_position.x as _,
-            self.node_position.y as _,
-            self.clip_rect.left as _,
-            self.clip_rect.top as _,
-            self.clip_rect.right.saturating_sub(self.clip_rect.left) as _,
-            self.clip_rect.bottom.saturating_sub(self.clip_rect.top) as _,
-        )
+        self.context
+            .canvas
+            .subview_mut_with_clip(self.node_position, self.clip_rect)
     }
 
     /// Prepares to begin drawing a node by moving to the node's position and invoking the given
@@ -300,13 +318,16 @@ impl ComponentDrawer<'_> {
         self.node_id = node_id;
         let layout = self.layout();
         self.node_position = Point {
-            x: self.node_position.x + layout.location.x as i16,
-            y: self.node_position.y + layout.location.y as i16,
+            x: self
+                .node_position
+                .x
+                .saturating_add(layout.location.x as i64),
+            y: self
+                .node_position
+                .y
+                .saturating_add(layout.location.y as i64),
         };
-        self.node_size = Size {
-            width: layout.size.width as u16,
-            height: layout.size.height as u16,
-        };
+        self.node_size = layout.size.map(|size| size as i64);
         f(self);
         self.node_id = old_node_id;
         self.node_position = old_node_position;
@@ -314,7 +335,6 @@ impl ComponentDrawer<'_> {
     }
 
     /// Prepares to begin drawing a node's children by shrinking the clipping rectangle if necessary.
-    /// Clip arithmetic preserves the full unsigned layout size, even beyond i16::MAX.
     pub(crate) fn with_clip_rect_for_children<F>(&mut self, f: F)
     where
         F: FnOnce(&mut Self),
@@ -328,26 +348,29 @@ impl ComponentDrawer<'_> {
 
         let old_clip_rect = self.clip_rect;
         let layout = self.layout();
-        let boundary = |coordinate: i64| coordinate.clamp(0, i64::from(u16::MAX)) as u16;
         if overflow.x != Overflow::Visible {
-            let x = i64::from(self.node_position.x);
+            let x = self.node_position.x;
+            let width = self
+                .node_size
+                .width
+                .saturating_sub(layout.border.right as i64);
             self.clip_rect.left = self
                 .clip_rect
                 .left
-                .max(boundary(x + i64::from(layout.border.left as i32)));
-            self.clip_rect.right = self.clip_rect.right.min(boundary(
-                x + i64::from(self.node_size.width) - i64::from(layout.border.right as i32),
-            ));
+                .max(x.saturating_add(layout.border.left as i64));
+            self.clip_rect.right = self.clip_rect.right.min(x.saturating_add(width));
         }
         if overflow.y != Overflow::Visible {
-            let y = i64::from(self.node_position.y);
+            let y = self.node_position.y;
+            let height = self
+                .node_size
+                .height
+                .saturating_sub(layout.border.bottom as i64);
             self.clip_rect.top = self
                 .clip_rect
                 .top
-                .max(boundary(y + i64::from(layout.border.top as i32)));
-            self.clip_rect.bottom = self.clip_rect.bottom.min(boundary(
-                y + i64::from(self.node_size.height) - i64::from(layout.border.bottom as i32),
-            ));
+                .max(y.saturating_add(layout.border.top as i64));
+            self.clip_rect.bottom = self.clip_rect.bottom.min(y.saturating_add(height));
         }
         f(self);
         self.clip_rect = old_clip_rect;
@@ -477,13 +500,12 @@ impl<'a> Tree<'a> {
         did_clear_terminal_output
     }
 
-    fn render(
+    fn update_and_layout(
         &mut self,
         max_width: Option<usize>,
         terminal: Option<&mut Terminal<'_>>,
-    ) -> RenderOutput {
+    ) -> (Size<usize>, bool) {
         let did_clear_terminal_output = self.update(max_width, terminal);
-
         self.layout_engine
             .compute_layout_with_measure(
                 self.wrapper_node_id,
@@ -506,29 +528,33 @@ impl<'a> Tree<'a> {
             .layout_engine
             .layout(self.wrapper_node_id)
             .expect("we should be able to get the wrapper layout");
-        let mut canvas = Canvas::new(
-            wrapper_layout.size.width as _,
-            wrapper_layout.size.height as _,
-        );
+        let size = Size {
+            width: wrapper_layout.size.width as usize,
+            height: wrapper_layout.size.height as usize,
+        };
+        (size, did_clear_terminal_output)
+    }
+
+    fn render(
+        &mut self,
+        max_width: Option<usize>,
+        terminal: Option<&mut Terminal<'_>>,
+    ) -> RenderOutput {
+        let (size, did_clear_terminal_output) = self.update_and_layout(max_width, terminal);
+        let mut canvas = Canvas::new(size.width, size.height);
         let root_layout = self
             .layout_engine
             .layout(self.root_component.node_id())
             .expect("we should be able to get the root layout");
         let mut drawer = ComponentDrawer {
             node_id: self.root_component.node_id(),
-            node_position: Point {
-                x: root_layout.location.x as _,
-                y: root_layout.location.y as _,
-            },
-            node_size: Size {
-                width: root_layout.size.width as _,
-                height: root_layout.size.height as _,
-            },
+            node_position: root_layout.location.map(|position| position as i64),
+            node_size: root_layout.size.map(|size| size as i64),
             clip_rect: Rect {
                 left: 0,
-                right: wrapper_layout.size.width as _,
+                right: size.width as i64,
                 top: 0,
-                bottom: wrapper_layout.size.height as _,
+                bottom: size.height as i64,
             },
             context: DrawContext {
                 layout_engine: &self.layout_engine,
@@ -624,6 +650,13 @@ pub(crate) fn render<E: ElementExt>(mut e: E, max_width: Option<usize>) -> Canva
     let h = e.helper();
     let mut tree = Tree::new(e.props_mut(), h);
     tree.render(max_width, None).canvas
+}
+
+pub(crate) fn measure<E: ElementExt>(element: &mut E, max_width: Option<usize>) -> (usize, usize) {
+    let helper = element.helper();
+    let mut tree = Tree::new(element.props_mut(), helper);
+    let (size, _) = tree.update_and_layout(max_width, None);
+    (size.width, size.height)
 }
 
 pub(crate) async fn terminal_render_loop<E>(e: &mut E, term: Terminal<'_>) -> io::Result<()>
@@ -1317,6 +1350,24 @@ mod tests {
     }
 
     #[test]
+    fn test_tall_content_draws_through_nested_translated_clips() {
+        let canvas = element! {
+            View(width: 2, height: 4, overflow: Overflow::Hidden) {
+                View(position: Position::Absolute, top: -40000, width: 2, height: 80004) {
+                    View(position: Position::Absolute, top: -40000, width: 2, height: 80002, overflow: Overflow::Hidden) {
+                        Text(content: format!("{}a\nb\nc\nd", "\n".repeat(80000)))
+                        View(position: Position::Absolute, left: 1, top: 80001, width: 1, height: 1) {
+                            Text(content: "x")
+                        }
+                    }
+                }
+            }
+        }
+        .render(None);
+        assert_eq!(canvas.to_string(), "a\nbx\n\n\n");
+    }
+
+    #[test]
     fn test_large_horizontal_overflow_clip_keeps_visible_text() {
         let canvas = element! {
             View(width: 40000, height: 1, overflow: Overflow::Hidden) {
@@ -1336,5 +1387,41 @@ mod tests {
         }
         .render(None);
         assert_eq!(canvas.get_text(0, 0, 1, 1), "v");
+    }
+
+    #[test]
+    fn visible_rows_are_relative_and_respect_ancestor_clipping() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default, Props)]
+        struct ProbeProps {
+            rows: Arc<Mutex<Vec<Range<usize>>>>,
+        }
+
+        #[component]
+        fn Probe(mut hooks: Hooks, props: &ProbeProps) -> impl Into<AnyElement<'static>> {
+            struct Capture(Arc<Mutex<Vec<Range<usize>>>>);
+            impl Hook for Capture {
+                fn pre_component_draw(&mut self, drawer: &mut ComponentDrawer) {
+                    self.0.lock().unwrap().push(drawer.visible_rows());
+                }
+            }
+
+            hooks.use_hook(|| Capture(Arc::clone(&props.rows)));
+            element!(View(width: 4, height: 8))
+        }
+
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        element! {
+            View(width: 10, height: 10) {
+                View(width: 6, height: 4, overflow: Overflow::Hidden) {
+                    View(position: Position::Absolute, left: -2, top: -3) { Probe(rows: Arc::clone(&rows)) }
+                    View(position: Position::Absolute, left: 8, top: 0) { Probe(rows: Arc::clone(&rows)) }
+                    View(position: Position::Absolute, left: 0, top: 8) { Probe(rows: Arc::clone(&rows)) }
+                }
+            }
+        }
+        .render(None);
+        assert_eq!(*rows.lock().unwrap(), [3..7, 0..0, 0..0]);
     }
 }
